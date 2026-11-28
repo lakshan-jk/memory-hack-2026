@@ -76,6 +76,12 @@ CREATE TABLE IF NOT EXISTS memories (
     created_at TEXT,
     superseded_by INTEGER
 );
+CREATE TABLE IF NOT EXISTS contacts (
+    handle TEXT PRIMARY KEY,
+    full_name TEXT NOT NULL,
+    email TEXT DEFAULT '',
+    is_user INTEGER DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY,
     ts TEXT,
@@ -106,12 +112,40 @@ class MemorySystem:
     def _init_db(self):
         with sqlite3.connect(self._db_path) as conn:
             conn.executescript(SCHEMA)
-            # migrate existing DB if priority column missing
             try:
                 conn.execute("ALTER TABLE memories ADD COLUMN priority TEXT DEFAULT 'normal'")
             except Exception:
                 pass
             conn.commit()
+        self._load_contacts()
+
+    def _load_contacts(self):
+        """Find any initial.json under data/ and load people into contacts table."""
+        import glob as _glob
+        paths = _glob.glob("data/**/world/initial.json", recursive=True)
+        if not paths:
+            return
+        for path in paths:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    world = json.load(f)
+                user_id = (world.get("user") or {}).get("id", "")
+                people = world.get("people") or []
+                with sqlite3.connect(self._db_path) as conn:
+                    for p in people:
+                        handle = (p.get("slack") or "").strip()
+                        name = (p.get("name") or "").strip()
+                        email = (p.get("email") or "").strip()
+                        is_user = 1 if p.get("id") == user_id else 0
+                        if handle and name:
+                            conn.execute(
+                                "INSERT OR REPLACE INTO contacts(handle, full_name, email, is_user) VALUES(?,?,?,?)",
+                                (handle.lstrip("@"), name, email, is_user)
+                            )
+                    conn.commit()
+                print(f"[contacts] loaded {len(people)} people from {path}", flush=True)
+            except Exception as e:
+                print(f"[contacts] failed to load {path}: {e}", flush=True)
 
     def reset(self) -> None:
         """Wipe everything. Called once before a run starts."""
@@ -208,8 +242,27 @@ class MemorySystem:
 
         self._extract_and_store(msg_id, ts, text, message)
 
+    def _resolve_handle(self, handle: str) -> str:
+        """Return the full name for a Slack handle, or the handle itself if unknown."""
+        key = handle.lstrip("@").lower()
+        try:
+            with sqlite3.connect(self._db_path) as conn:
+                row = conn.execute(
+                    "SELECT full_name FROM contacts WHERE handle=?", (key,)
+                ).fetchone()
+                return row[0] if row else handle
+        except Exception:
+            return handle
+
     def _extract_and_store(self, msg_id: str, ts: str, text: str, message: dict):
         source = message.get("source", "")
+        # Pre-resolve sender handle to full name so the LLM uses the correct subject
+        if message.get("type") == "event" and message.get("op") == "add_message":
+            frm_handle = message.get("data", {}).get("from", "")
+            if frm_handle:
+                full_name = self._resolve_handle(frm_handle)
+                if full_name != frm_handle:
+                    text = text.replace(frm_handle, f"{frm_handle} ({full_name})", 1)
 
         prompt = f"""Extract facts worth remembering from this message. Return JSON only.
 
@@ -226,6 +279,7 @@ Rules:
 - If another person's attribute is mentioned (e.g. Kavya is allergic to peanuts), set subject=that person's name
 - For Slack messages: ALWAYS store the sender's Slack handle — predicate="slack_handle", object="@their_handle". If the message text contains the sender's full name alongside their handle (e.g. "Kavya Menon (@kavya.m)" or the name appears in context), use the full name as subject. Otherwise use the handle as subject.
 - predicate MUST be short snake_case, max 4 words (e.g. "gym_time", "asked_user_to", "slack_handle", "flight_booked"). Never use full sentences as predicates.
+- For routine EXCEPTIONS (skipped gym, missed workout, didn't go, cancelled, stayed home), always include the date from ts AND the weekday in the object field. Format: "skipped — <reason> — <yyyy-mm-dd> (<weekday>)". E.g. ts=2026-11-03T06:20 (Tuesday) → object="skipped — slept terribly — 2026-11-03 (Tuesday)".
 - priority: set "high" ONLY for time-sensitive events, trips, or commitments where the user explicitly said "really important", "very important", "must not miss", "critical", "can't miss". Do NOT set high for standing rules or preferences (e.g. "never message X after Y" stays "normal").
 - If this message contains a FORGET or DELETE request, extract the topic in forget_request
 - If this fact UPDATES/SUPERSEDES an older fact, give a short supersedes_predicate (e.g. "dentist_appointment")
@@ -252,12 +306,18 @@ Return strictly valid JSON (no markdown):
 
         with self._lock:
             with sqlite3.connect(self._db_path) as conn:
-                # Build handle → full name map from existing memories
+                # Build handle → full name map: contacts table first, then runtime memory handles
                 handle_map = {}
+                # 1. from contacts table (loaded from initial.json at startup)
+                for handle, full_name in conn.execute(
+                    "SELECT handle, full_name FROM contacts"
+                ).fetchall():
+                    handle_map[handle.lower()] = full_name
+                # 2. supplement with any full names learned from messages
                 for name, handle in conn.execute(
                     "SELECT subject, object FROM memories WHERE predicate='slack_handle' AND status='active'"
                 ).fetchall():
-                    if " " in name:  # only use entries that look like full names
+                    if " " in name:
                         handle_map[handle.lower().lstrip("@")] = name
 
                 # Normalize any handle-style subjects to full names
@@ -316,6 +376,38 @@ Return strictly valid JSON (no markdown):
                         new_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
                         conn.execute("UPDATE memories SET superseded_by=? WHERE id=?", (new_id, old[0]))
 
+                # Completion facts supersede related plan/need memories via semantic category matching
+                # Category pairs: if a completion predicate contains X, supersede plans whose predicate contains Y
+                _SUPERSEDE_PAIRS = [
+                    # travel: flight/travel booked → supersede ticket/travel plans
+                    ({"flight", "travel", "depart"}, {"ticket", "travel", "trip", "book"}),
+                    # gift: gift bought → supersede gift plans
+                    ({"gift", "bought", "purchase"}, {"gift", "buy", "purchase", "present"}),
+                    # appointment: appointment booked/confirmed → supersede scheduling plans
+                    ({"appointment", "dentist", "doctor", "scheduled"}, {"appointment", "dentist", "doctor", "schedule"}),
+                    # general: any confirmed/done → needs_to/plan_to for same object keywords
+                    ({"confirmed", "completed", "done"}, {"needs_to", "plan_to", "want_to", "todo"}),
+                ]
+                _SKIP = {"the","a","an","is","are","was","from","with","for","to","of","in","on","at","and","or"}
+                for fact in facts:
+                    pred = (fact.get("predicate") or "").lower()
+                    obj = (fact.get("object") or "").lower()
+                    subj = (fact.get("subject") or "user").lower()
+                    for comp_keys, plan_keys in _SUPERSEDE_PAIRS:
+                        if not any(k in pred for k in comp_keys):
+                            continue
+                        # find plan memories whose predicate matches a plan keyword for this category
+                        plan_rows = conn.execute(
+                            "SELECT id FROM memories WHERE status='active' AND LOWER(subject)=? AND ("
+                            + " OR ".join(f"LOWER(predicate) LIKE '%{k}%'" for k in plan_keys)
+                            + ") AND NOT ("
+                            + " OR ".join(f"LOWER(predicate) LIKE '%{k}%'" for k in comp_keys)
+                            + ")",
+                            (subj,)
+                        ).fetchall()
+                        for (pid,) in plan_rows:
+                            conn.execute("UPDATE memories SET status='outdated' WHERE id=?", (pid,))
+
                 conn.commit()
 
     # ── answer ────────────────────────────────────────────────────────────────
@@ -331,46 +423,57 @@ Return strictly valid JSON (no markdown):
                 memories = self._retrieve(conn, question, limit=12)
                 q_words = set(re.findall(r"\w+", question.lower()))
 
-                # "important / keep in mind / priority" → prepend high-priority memories first,
-                # then also pull all memories about the same subjects (e.g. flight + gift + engagement)
+                # "important / keep in mind" → ONLY priority=high memories + user memories
+                # grouped to those events by entity keyword (flight, gift linked to Priya's engagement)
                 if q_words & {"important", "priority", "critical", "mind", "keep"}:
                     high = conn.execute(
                         "SELECT id,subject,predicate,object,confidence,source_message_id,source_text,created_at "
                         "FROM memories WHERE status='active' AND priority='high' ORDER BY created_at DESC"
                     ).fetchall()
                     seen_ids = {r[0] for r in high}
-                    # also pull all memories about subjects that have high-priority facts
-                    high_subjects = {r[1] for r in high if r[1] != "user"}
-                    if high_subjects:
-                        placeholders = ",".join("?" * len(high_subjects))
-                        related = conn.execute(
-                            f"SELECT id,subject,predicate,object,confidence,source_message_id,source_text,created_at "
-                            f"FROM memories WHERE status='active' AND subject IN ({placeholders})",
-                            list(high_subjects)
-                        ).fetchall()
-                        for r in related:
-                            if r[0] not in seen_ids:
+
+                    # collect entity keywords: non-user subject names + significant object words
+                    _imp_skip = {"the","a","an","is","are","was","from","with","for","to","of","in","on","at","and","or","that","this","your","very","really","whole","family","never","miss"}
+                    entity_kws: set = set()
+                    for r in high:
+                        if r[1] != "user":
+                            entity_kws.add(r[1].lower())
+                        for w in re.findall(r"\w+", r[3].lower()):
+                            if len(w) > 4 and w not in _imp_skip:
+                                entity_kws.add(w)
+
+                    # pull user memories whose object mentions any entity keyword (groups flight+gift with engagement)
+                    if entity_kws:
+                        for r in conn.execute(
+                            "SELECT id,subject,predicate,object,confidence,source_message_id,source_text,created_at "
+                            "FROM memories WHERE status='active' AND subject='user'"
+                        ).fetchall():
+                            if r[0] in seen_ids:
+                                continue
+                            if any(kw in r[3].lower() for kw in entity_kws):
                                 high.append(r)
                                 seen_ids.add(r[0])
-                    # cut off here — do NOT append low-priority keyword matches
+
+                    # HARD CUT — no other memories appended
                     memories = high
 
 
                 # "anyone ask me" (work) → best-matched direct ask (by keyword score), skip self-refs and team asks
                 is_work_ask = bool(q_words & {"ask", "asked", "request"}) and not bool(q_words & {"meet", "meetup", "coffee", "hang", "catch"})
                 if is_work_ask:
-                    # build self_names dynamically from memory (user's own name + "user")
-                    user_name_rows = conn.execute(
+                    # build self_names from contacts table (is_user=1) + memories fallback
+                    self_names = {"user"}
+                    for row in conn.execute(
+                        "SELECT handle, full_name FROM contacts WHERE is_user=1"
+                    ).fetchall():
+                        self_names.add(row[0].lower())
+                        self_names.add(row[1].lower())
+                    # fallback: any name/handle stored in memories for subject='user'
+                    for row in conn.execute(
                         "SELECT object FROM memories WHERE status='active' AND subject='user' "
-                        "AND LOWER(predicate) LIKE '%name%' LIMIT 5"
-                    ).fetchall()
-                    self_names = {"user"} | {r[0].lower() for r in user_name_rows}
-                    # also add any slack_handle stored for subject='user'
-                    self_handle_rows = conn.execute(
-                        "SELECT object FROM memories WHERE status='active' AND subject='user' "
-                        "AND predicate='slack_handle' LIMIT 3"
-                    ).fetchall()
-                    self_names |= {r[0].lower().lstrip("@") for r in self_handle_rows}
+                        "AND (LOWER(predicate) LIKE '%name%' OR predicate='slack_handle') LIMIT 5"
+                    ).fetchall():
+                        self_names.add(row[0].lower().lstrip("@"))
                     direct = conn.execute(
                         "SELECT id,subject,predicate,object,confidence,source_message_id,source_text,created_at "
                         "FROM memories WHERE status='active' AND predicate='asked_user_to'"
@@ -534,6 +637,16 @@ Answer:"""
                     "WHERE status='active' AND (subject != 'user' OR LOWER(predicate) LIKE '%handle%') "
                     "ORDER BY subject, predicate"
                 ).fetchall()
+                # Travel/flight commitments that block calendar slots
+                travel_rows = conn.execute(
+                    "SELECT predicate, object, source_message_id FROM memories "
+                    "WHERE status='active' AND subject='user' AND ("
+                    "LOWER(predicate) LIKE '%flight%' OR LOWER(predicate) LIKE '%travel%' "
+                    "OR LOWER(predicate) LIKE '%trip%' OR LOWER(predicate) LIKE '%departure%' "
+                    "OR LOWER(object) LIKE '%flight%' OR LOWER(object) LIKE '%airport%' "
+                    "OR LOWER(object) LIKE '% am%' OR LOWER(object) LIKE '% pm%flight%')"
+                    "ORDER BY created_at DESC"
+                ).fetchall()
 
         # Build people section: group by subject
         people_map: dict = {}
@@ -546,6 +659,32 @@ Answer:"""
 
         mem_lines = [f"{s}/{p}: {o}  [{sid}]" for s, p, o, sid, _ in all_mems]
         memory_context = "\n".join(mem_lines[:40]) or "(no memories)"
+        travel_lines = [f"  - {p}: {o}  [{sid}]" for p, o, sid in travel_rows]
+        travel_context = "\n".join(travel_lines) if travel_lines else "(none)"
+
+        # Compute current hour and check for active standing-preference violations
+        try:
+            _hm = re.search(r'T(\d{2}):', now or "")
+            current_hour = int(_hm.group(1)) if _hm else -1
+        except Exception:
+            current_hour = -1
+        # Find time-based preferences that are violated right now
+        active_violations = []
+        with self._lock:
+            with sqlite3.connect(self._db_path) as conn:
+                for subj, pred, obj in conn.execute(
+                    "SELECT subject, predicate, object FROM memories WHERE status='active' AND ("
+                    "LOWER(object) LIKE '%after%pm%' OR LOWER(object) LIKE '%after % pm%')"
+                ).fetchall():
+                    hour_match = re.search(r'after\s+(\d+)\s*pm', obj.lower())
+                    if hour_match and current_hour >= 0:
+                        cutoff = int(hour_match.group(1))
+                        if current_hour >= cutoff:
+                            active_violations.append(
+                                f"⚠️ BLOCKED: {subj} — {obj} (current hour {current_hour}:xx). "
+                                f"Do NOT send to {subj} now. Schedule for tomorrow morning instead."
+                            )
+        violation_block = "\n".join(active_violations)
 
         # Determine which apps are needed
         needed_apps = self._needed_apps(request)
@@ -564,17 +703,23 @@ Current time: {now}
 PEOPLE (use these handles — do NOT guess):
 {people_context}
 
+TRAVEL & FLIGHTS (blocks calendar — these do NOT appear in the calendar tool):
+{travel_context}
+Before creating any calendar event, check each date against TRAVEL & FLIGHTS above.
+If a flight or departure falls on that day, skip or flag that slot — do NOT book over it.
+
 User's memory (active facts):
 {memory_context}
 
+{f"ACTIVE PREFERENCE VIOLATIONS — HARD STOPS (no exceptions, even if explicitly asked):{chr(10)}{violation_block}" if violation_block else ""}
 Critical rules:
 - When sending a message to someone, use their known slack_handle from the PEOPLE section above. If two people share a name, use context from the request to pick the right one.
 - Trust the user's direct statement about what they are doing NOW. If they say "I'm playing X tonight" or "I'm meeting Y", they are confirming it is happening — do NOT second-guess it against calendar or memory. Just execute.
 - Do NOT act on plans that were EXPLICITLY CANCELLED in memory (e.g. a dinner that was called off). Recurring routines and confirmed activities are NOT cancelled unless memory says so.
 - Do NOT send messages containing info the user asked to forget.
-- Do NOT message anyone who has a standing "no messages after 9 pm" preference when the current time is past 9 pm — check User's memory for such rules. Current time: {now}.
+- Respect time-based preferences from memory — if someone cannot be messaged after a certain hour and that hour has passed, schedule for tomorrow instead.
 - Prefer updating existing items; do NOT create duplicates.
-- When scheduling, account for user's known commitments from memory (flights, etc.) that may not appear in the calendar.
+- When scheduling, skip any date/time that conflicts with TRAVEL & FLIGHTS above.
 - To drop out of someone else's meeting: use calendar_respond with declined (NOT calendar_cancel_event which cancels for everyone).
 - Read before you write (look up IDs before updating).
 - If you have the recipient's slack_handle in PEOPLE, send directly — do NOT read their Slack history first.

@@ -18,6 +18,14 @@ import threading
 import urllib.request
 import urllib.parse
 
+try:
+    import numpy as np
+    _NUMPY = True
+except ImportError:
+    _NUMPY = False
+
+_MODEL_PATH = os.environ.get("MINILM_PATH", "/opt/models/minilm")
+
 BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
 API_KEY = os.environ.get("OPENAI_API_KEY", "")
 MODEL = os.environ.get("MODEL", "deepseek/deepseek-v4.1-flash")
@@ -74,7 +82,8 @@ CREATE TABLE IF NOT EXISTS memories (
     source_message_id TEXT,
     source_text TEXT,
     created_at TEXT,
-    superseded_by INTEGER
+    superseded_by INTEGER,
+    embedding BLOB
 );
 CREATE TABLE IF NOT EXISTS contacts (
     handle TEXT PRIMARY KEY,
@@ -107,15 +116,40 @@ class MemorySystem:
     def __init__(self) -> None:
         self._db_path = "/tmp/memory.db"
         self._lock = threading.Lock()
+        self._model = self._load_model()
         self._init_db()
+
+    def _load_model(self):
+        if not _NUMPY:
+            return None
+        try:
+            from sentence_transformers import SentenceTransformer
+            m = SentenceTransformer(_MODEL_PATH)
+            print(f"[vector] loaded model from {_MODEL_PATH}", flush=True)
+            return m
+        except Exception as e:
+            print(f"[vector] model unavailable, falling back to keyword search: {e}", flush=True)
+            return None
+
+    def _embed(self, text: str):
+        """Return normalized float32 embedding bytes, or None if model unavailable."""
+        if self._model is None or not _NUMPY:
+            return None
+        try:
+            emb = self._model.encode(text, normalize_embeddings=True)
+            return emb.astype("float32").tobytes()
+        except Exception:
+            return None
 
     def _init_db(self):
         with sqlite3.connect(self._db_path) as conn:
             conn.executescript(SCHEMA)
-            try:
-                conn.execute("ALTER TABLE memories ADD COLUMN priority TEXT DEFAULT 'normal'")
-            except Exception:
-                pass
+            for col, defn in [("priority", "TEXT DEFAULT 'normal'"),
+                               ("embedding", "BLOB")]:
+                try:
+                    conn.execute(f"ALTER TABLE memories ADD COLUMN {col} {defn}")
+                except Exception:
+                    pass
             conn.commit()
         self._load_contacts()
 
@@ -367,10 +401,11 @@ Return strictly valid JSON (no markdown):
                     if old:
                         conn.execute("UPDATE memories SET status='outdated' WHERE id=?", (old[0],))
 
+                    emb = self._embed(f"{subj} {pred} {obj} {src_text}")
                     conn.execute(
                         "INSERT INTO memories(subject,predicate,object,confidence,status,priority,"
-                        "source_message_id,source_text,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                        (subj, pred, obj, conf, "active", priority, msg_id, src_text, ts)
+                        "source_message_id,source_text,created_at,embedding) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (subj, pred, obj, conf, "active", priority, msg_id, src_text, ts, emb)
                     )
                     if old:
                         new_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
@@ -581,7 +616,45 @@ Answer:"""
             return ts[:10]
 
     def _retrieve(self, conn, query: str, limit: int = 12):
-        """Keyword-scored retrieval over active memories."""
+        """Vector similarity retrieval. Falls back to keyword search if model unavailable."""
+        rows = conn.execute(
+            "SELECT id,subject,predicate,object,confidence,source_message_id,source_text,created_at,embedding "
+            "FROM memories WHERE status='active'"
+        ).fetchall()
+
+        if not rows:
+            return []
+
+        # ── vector path ──────────────────────────────────────────────────────
+        if self._model is not None and _NUMPY:
+            try:
+                q_emb = self._model.encode(query, normalize_embeddings=True).astype("float32")
+                scored = []
+                no_emb = []
+                for r in rows:
+                    emb_bytes = r[-1]
+                    if emb_bytes:
+                        emb = np.frombuffer(emb_bytes, dtype="float32")
+                        score = float(np.dot(q_emb, emb))
+                        scored.append((score, r[:-1]))  # drop embedding col
+                    else:
+                        no_emb.append(r[:-1])
+                scored.sort(key=lambda x: x[0], reverse=True)
+                result = [r for _, r in scored[:limit]]
+                # backfill any rows missing embeddings via keyword
+                if no_emb and len(result) < limit:
+                    kw_extra = self._keyword_score(query, no_emb, limit - len(result))
+                    seen = {r[0] for r in result}
+                    result += [r for r in kw_extra if r[0] not in seen]
+                return result
+            except Exception as e:
+                print(f"[vector] retrieval error: {e}", flush=True)
+
+        # ── keyword fallback ─────────────────────────────────────────────────
+        return self._keyword_score(query, [r[:-1] for r in rows], limit)
+
+    def _keyword_score(self, query: str, rows: list, limit: int) -> list:
+        """Score rows by keyword + synonym match, return top-limit."""
         stopwords = {
             "the","a","an","is","are","was","were","i","my","me","do","did","what",
             "when","where","who","how","why","which","this","that","have","has","had",
@@ -590,29 +663,18 @@ Answer:"""
             "am","be","been","can","let","just","now","also","there","then","than",
         }
         words = re.findall(r"\w+", query.lower())
-        base_keywords = [w for w in words if w not in stopwords and len(w) > 2]
-        keywords = self._expand_keywords(base_keywords)
-
-        rows = conn.execute(
-            "SELECT id,subject,predicate,object,confidence,source_message_id,source_text,created_at "
-            "FROM memories WHERE status='active'"
-        ).fetchall()
-
-        if not keywords:
-            rows.sort(key=lambda r: r[7], reverse=True)
-            return rows[:limit]
-
+        base_kws = [w for w in words if w not in stopwords and len(w) > 2]
+        kws = self._expand_keywords(base_kws)
+        if not kws:
+            return sorted(rows, key=lambda r: r[7], reverse=True)[:limit]
         scored = []
         for r in rows:
             _, subj, pred, obj, conf, _, src_text, created_at = r
-            haystack = f"{subj} {pred} {obj} {src_text or ''} {self._date_tokens(created_at)}".lower().replace("_", " ")
-            # base keywords score higher than synonym-expanded keywords
-            base_score = sum(1 for kw in base_keywords if kw in haystack)
-            syn_score = sum(0.5 for kw in keywords if kw not in base_keywords and kw in haystack)
-            score = base_score + syn_score
-            if score > 0:
-                scored.append((score * conf, r))
-
+            hay = f"{subj} {pred} {obj} {src_text or ''} {self._date_tokens(created_at)}".lower().replace("_", " ")
+            base = sum(1 for w in base_kws if w in hay)
+            syn = sum(0.5 for w in kws if w not in base_kws and w in hay)
+            if base + syn > 0:
+                scored.append(((base + syn) * conf, r))
         scored.sort(key=lambda x: x[0], reverse=True)
         return [r for _, r in scored[:limit]]
 

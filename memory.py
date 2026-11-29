@@ -102,14 +102,36 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS noise_channels (
+    channel TEXT PRIMARY KEY,
+    noise_count INTEGER DEFAULT 0,
+    signal_count INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS learned_supersede_pairs (
+    completion_pred TEXT NOT NULL,
+    plan_pred TEXT NOT NULL,
+    count INTEGER DEFAULT 1,
+    PRIMARY KEY (completion_pred, plan_pred)
+);
+CREATE TABLE IF NOT EXISTS learned_pending_predicates (
+    predicate TEXT PRIMARY KEY,
+    count INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS learned_app_routes (
+    keyword TEXT NOT NULL,
+    app TEXT NOT NULL,
+    count INTEGER DEFAULT 1,
+    PRIMARY KEY (keyword, app)
+);
 """
 
-# Messages that are almost always noise — skip LLM extraction
+# Universal noise — not persona-specific; persona-specific junk is learned at runtime
 _NOISE_PATTERNS = [
-    "koramangala flyover", "parking level", "parking b2", "lost and found",
-    "dependabot", "feature flag", "staging db credential", "settlement batch",
-    "new this week on", "streamhouse",
+    "dependabot", "feature flag", "staging db credential",
+    "new this week on", "unsubscribe",
 ]
+
+_NOISE_THRESHOLD = 5  # skip a channel once it has this many more noise hits than signal hits
 
 
 class MemorySystem:
@@ -153,6 +175,59 @@ class MemorySystem:
             conn.commit()
         self._load_contacts()
 
+    def _mark_outdated(self, conn, fact_id: int, old_pred: str = None, new_pred: str = None):
+        """Mark a memory outdated and learn from it (pending predicate + supersede pair)."""
+        conn.execute("UPDATE memories SET status='outdated' WHERE id=?", (fact_id,))
+        if old_pred:
+            conn.execute(
+                "INSERT INTO learned_pending_predicates(predicate, count) VALUES(?,1) "
+                "ON CONFLICT(predicate) DO UPDATE SET count=count+1",
+                (old_pred.lower(),)
+            )
+        if old_pred and new_pred:
+            conn.execute(
+                "INSERT INTO learned_supersede_pairs(completion_pred, plan_pred, count) VALUES(?,?,1) "
+                "ON CONFLICT(completion_pred, plan_pred) DO UPDATE SET count=count+1",
+                (new_pred.lower(), old_pred.lower())
+            )
+
+    def _learn_noise(self, channel: str, has_facts: bool):
+        """Update the noise/signal counter for a channel after extraction."""
+        if not channel:
+            return
+        key = channel.lower()
+        with sqlite3.connect(self._db_path) as conn:
+            conn.execute(
+                "INSERT INTO noise_channels(channel, noise_count, signal_count) VALUES(?,0,0) "
+                "ON CONFLICT(channel) DO NOTHING", (key,)
+            )
+            if has_facts:
+                conn.execute(
+                    "UPDATE noise_channels SET signal_count=signal_count+1 WHERE channel=?", (key,)
+                )
+            else:
+                conn.execute(
+                    "UPDATE noise_channels SET noise_count=noise_count+1 WHERE channel=?", (key,)
+                )
+            conn.commit()
+
+    def _is_learned_noise(self, channel: str) -> bool:
+        """Return True if this channel is a learned noise source."""
+        if not channel:
+            return False
+        key = channel.lower()
+        try:
+            with sqlite3.connect(self._db_path) as conn:
+                row = conn.execute(
+                    "SELECT noise_count, signal_count FROM noise_channels WHERE channel=?", (key,)
+                ).fetchone()
+            if row:
+                noise, signal = row
+                return (noise - signal) >= _NOISE_THRESHOLD
+        except Exception:
+            pass
+        return False
+
     def _load_contacts(self):
         """Find any initial.json under data/ and load people into contacts table."""
         import glob as _glob
@@ -188,6 +263,10 @@ class MemorySystem:
                 conn.execute("DELETE FROM memories")
                 conn.execute("DELETE FROM events")
                 conn.execute("DELETE FROM meta")
+                conn.execute("DELETE FROM noise_channels")
+                conn.execute("DELETE FROM learned_supersede_pairs")
+                conn.execute("DELETE FROM learned_pending_predicates")
+                conn.execute("DELETE FROM learned_app_routes")
                 conn.commit()
 
     # ── helpers ──────────────────────────────────────────────────────────────
@@ -250,9 +329,15 @@ class MemorySystem:
 
         return ""
 
-    def _is_noise(self, text: str) -> bool:
+    def _is_noise(self, text: str, message: dict = None) -> bool:
         tl = text.lower()
-        return any(p in tl for p in _NOISE_PATTERNS)
+        if any(p in tl for p in _NOISE_PATTERNS):
+            return True
+        if message:
+            channel = (message.get("data", {}).get("channel", "") or "").lower()
+            if channel and self._is_learned_noise(channel):
+                return True
+        return False
 
     # ── add_message ───────────────────────────────────────────────────────────
 
@@ -271,7 +356,7 @@ class MemorySystem:
                 conn.commit()
 
         text = self._msg_to_text(message)
-        if not text or self._is_noise(text):
+        if not text or self._is_noise(text, message):
             return
 
         self._extract_and_store(msg_id, ts, text, message)
@@ -338,6 +423,11 @@ Return strictly valid JSON (no markdown):
         forget_req = result.get("forget_request")
         supersedes_pred = result.get("supersedes_predicate")
 
+        # Learn noise dynamically: track whether this channel yielded useful facts
+        channel = (message.get("data", {}).get("channel", "") or "")
+        if channel and message.get("type") == "event":
+            self._learn_noise(channel, has_facts=bool(facts))
+
         with self._lock:
             with sqlite3.connect(self._db_path) as conn:
                 # Build handle → full name map: contacts table first, then runtime memory handles
@@ -372,15 +462,17 @@ Return strictly valid JSON (no markdown):
                         (f"%{kw}%", f"%{kw}%", f"%{kw}%")
                     )
 
-                # Supersede by explicit predicate hint
+                # Supersede by explicit predicate hint (LLM-signalled)
+                _new_preds = [f.get("predicate", "").lower() for f in facts if f.get("predicate")]
                 if supersedes_pred:
                     kw = supersedes_pred.lower()
                     rows = conn.execute(
-                        "SELECT id FROM memories WHERE status='active' AND LOWER(predicate) LIKE ?",
+                        "SELECT id, predicate FROM memories WHERE status='active' AND LOWER(predicate) LIKE ?",
                         (f"%{kw}%",)
                     ).fetchall()
-                    for (old_id,) in rows:
-                        conn.execute("UPDATE memories SET status='outdated' WHERE id=?", (old_id,))
+                    for (old_id, old_pred) in rows:
+                        self._mark_outdated(conn, old_id, old_pred,
+                                            _new_preds[0] if _new_preds else None)
 
                 for fact in facts:
                     subj = (fact.get("subject") or "user").strip()
@@ -399,7 +491,7 @@ Return strictly valid JSON (no markdown):
                         (subj, pred)
                     ).fetchone()
                     if old:
-                        conn.execute("UPDATE memories SET status='outdated' WHERE id=?", (old[0],))
+                        self._mark_outdated(conn, old[0], pred, pred)
 
                     emb = self._embed(f"{subj} {pred} {obj} {src_text}")
                     conn.execute(
@@ -412,36 +504,45 @@ Return strictly valid JSON (no markdown):
                         conn.execute("UPDATE memories SET superseded_by=? WHERE id=?", (new_id, old[0]))
 
                 # Completion facts supersede related plan/need memories via semantic category matching
-                # Category pairs: if a completion predicate contains X, supersede plans whose predicate contains Y
                 _SUPERSEDE_PAIRS = [
-                    # travel: flight/travel booked → supersede ticket/travel plans
                     ({"flight", "travel", "depart"}, {"ticket", "travel", "trip", "book"}),
-                    # gift: gift bought → supersede gift plans
                     ({"gift", "bought", "purchase"}, {"gift", "buy", "purchase", "present"}),
-                    # appointment: appointment booked/confirmed → supersede scheduling plans
                     ({"appointment", "dentist", "doctor", "scheduled"}, {"appointment", "dentist", "doctor", "schedule"}),
-                    # general: any confirmed/done → needs_to/plan_to for same object keywords
                     ({"confirmed", "completed", "done"}, {"needs_to", "plan_to", "want_to", "todo"}),
                 ]
-                _SKIP = {"the","a","an","is","are","was","from","with","for","to","of","in","on","at","and","or"}
                 for fact in facts:
                     pred = (fact.get("predicate") or "").lower()
-                    obj = (fact.get("object") or "").lower()
                     subj = (fact.get("subject") or "user").lower()
                     for comp_keys, plan_keys in _SUPERSEDE_PAIRS:
                         if not any(k in pred for k in comp_keys):
                             continue
-                        # find plan memories whose predicate matches a plan keyword for this category
                         plan_rows = conn.execute(
-                            "SELECT id FROM memories WHERE status='active' AND LOWER(subject)=? AND ("
+                            "SELECT id, predicate FROM memories WHERE status='active' AND LOWER(subject)=? AND ("
                             + " OR ".join(f"LOWER(predicate) LIKE '%{k}%'" for k in plan_keys)
                             + ") AND NOT ("
                             + " OR ".join(f"LOWER(predicate) LIKE '%{k}%'" for k in comp_keys)
                             + ")",
                             (subj,)
                         ).fetchall()
-                        for (pid,) in plan_rows:
-                            conn.execute("UPDATE memories SET status='outdated' WHERE id=?", (pid,))
+                        for (pid, old_pred) in plan_rows:
+                            self._mark_outdated(conn, pid, old_pred, pred)
+
+                # Also apply learned supersede pairs (built up over this run from prior messages)
+                learned_pairs = conn.execute(
+                    "SELECT completion_pred, plan_pred FROM learned_supersede_pairs WHERE count >= 2"
+                ).fetchall()
+                for fact in facts:
+                    pred = (fact.get("predicate") or "").lower()
+                    subj = (fact.get("subject") or "user").lower()
+                    for comp_pred, plan_pred in learned_pairs:
+                        if comp_pred in pred:
+                            extra_rows = conn.execute(
+                                "SELECT id, predicate FROM memories WHERE status='active' "
+                                "AND LOWER(subject)=? AND LOWER(predicate) LIKE ?",
+                                (subj, f"%{plan_pred}%")
+                            ).fetchall()
+                            for (pid, old_pred) in extra_rows:
+                                self._mark_outdated(conn, pid, old_pred, pred)
 
                 conn.commit()
 
@@ -523,10 +624,19 @@ Return strictly valid JSON (no markdown):
                     rest = [r for r in memories if "asked" not in r[2].lower()]
                     memories = direct[:1] + rest
 
-                # Pending/outstanding → also pull predicate-based matches
+                # Pending/outstanding → pull static + learned predicate matches
                 if q_words & self._PENDING_TRIGGERS:
+                    learned_preds = [
+                        r[0] for r in conn.execute(
+                            "SELECT predicate FROM learned_pending_predicates "
+                            "WHERE count >= 2 ORDER BY count DESC LIMIT 15"
+                        ).fetchall()
+                    ]
+                    all_pending = list(self._PENDING_PREDICATES) + [
+                        p for p in learned_preds if p not in self._PENDING_PREDICATES
+                    ]
                     like_clauses = " OR ".join(
-                        f"LOWER(predicate) LIKE '%{p}%'" for p in self._PENDING_PREDICATES
+                        f"LOWER(predicate) LIKE '%{p}%'" for p in all_pending
                     )
                     extra = conn.execute(
                         f"SELECT id,subject,predicate,object,confidence,source_message_id,source_text,created_at "
@@ -841,24 +951,72 @@ Critical rules:
 
         last = messages[-1]
         reply = last.get("content") or "Task completed."
+
+        # Learn app routes from this act trace
+        apps_used = set()
+        _app_prefixes = {
+            "slack": "slack_", "calendar": "calendar_", "email": "email_",
+            "reminders": "reminders_", "tasks": "tasks_", "docs": "docs_",
+        }
+        for t in trace:
+            tool = t.get("tool", "")
+            for app, prefix in _app_prefixes.items():
+                if tool.startswith(prefix):
+                    apps_used.add(app)
+        if apps_used:
+            stopwords = {"a","an","the","to","in","on","at","for","of","and","or","is","it","me","my","i"}
+            req_words = [w for w in re.findall(r"\w+", request.lower())
+                         if len(w) > 3 and w not in stopwords]
+            with self._lock:
+                with sqlite3.connect(self._db_path) as conn:
+                    for word in req_words[:8]:
+                        for app in apps_used:
+                            conn.execute(
+                                "INSERT INTO learned_app_routes(keyword, app, count) VALUES(?,?,1) "
+                                "ON CONFLICT(keyword, app) DO UPDATE SET count=count+1",
+                                (word, app)
+                            )
+                    conn.commit()
+
         return {"reply": reply, "trace": trace}
 
     def _needed_apps(self, request: str) -> list:
         rl = request.lower()
-        apps = []
+        stopwords = {"a","an","the","to","in","on","at","for","of","and","or","is","it","me","my","i"}
+        req_words = [w for w in re.findall(r"\w+", rl) if len(w) > 3 and w not in stopwords]
+
+        # Learned routes: pick apps where >=2 keywords from request have been seen before
+        learned_apps = set()
+        try:
+            with sqlite3.connect(self._db_path) as conn:
+                for word in req_words:
+                    for (app,) in conn.execute(
+                        "SELECT app FROM learned_app_routes WHERE keyword=? AND count >= 2", (word,)
+                    ).fetchall():
+                        learned_apps.add(app)
+        except Exception:
+            pass
+
+        # Static fallback
+        static_apps = []
         if any(w in rl for w in ["slack", "message", "dm", "send", "tell", "ping", "notify", "let", "inform"]):
-            apps.append("slack")
+            static_apps.append("slack")
         if any(w in rl for w in ["calendar", "meeting", "schedule", "event", "appointment", "book",
                                    "slot", "free", "1:1", "gym", "block", "move", "reschedule"]):
-            apps.append("calendar")
+            static_apps.append("calendar")
         if any(w in rl for w in ["email", "mail", "inbox", "reply"]):
-            apps.append("email")
+            static_apps.append("email")
         if any(w in rl for w in ["remind", "reminder"]):
-            apps.append("reminders")
+            static_apps.append("reminders")
         if any(w in rl for w in ["ticket", "task", "issue", "jira"]):
-            apps.append("tasks")
+            static_apps.append("tasks")
         if any(w in rl for w in ["doc", "document", "note"]):
-            apps.append("docs")
-        if not apps:
-            apps = ["slack", "calendar", "reminders"]
-        return apps
+            static_apps.append("docs")
+
+        # Merge: learned first, then static additions, deduplicated
+        apps = list(learned_apps)
+        for a in static_apps:
+            if a not in learned_apps:
+                apps.append(a)
+
+        return apps if apps else ["slack", "calendar", "reminders"]
